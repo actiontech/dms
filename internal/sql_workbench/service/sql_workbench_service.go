@@ -1688,11 +1688,11 @@ func (sqlWorkbenchService *SqlWorkbenchService) isEnableSQLAudit(dbService *biz.
 	return dbService.SQLEConfig.AuditEnabled && dbService.SQLEConfig.SQLQueryConfig.AuditEnabled
 }
 
-// normalizeSQLEAuditSchemaName 将 ODC SQL Server 的 database.schema 组合归一化为 SQLE 连接库名。
-// ODC 将 SQL Server 的 database.schema 平铺为 schema 名（如 TestDB.dbo），
+// normalizeSQLEAuditSchemaName 将 ODC SQL Server / PostgreSQL 的 database.schema 组合归一化为 SQLE 连接库名。
+// ODC 将 SQL Server 与 PostgreSQL 的 database.schema 平铺为 schema 名（如 TestDB.dbo、testdb.public），
 // 而 SQLE 直连审核会把 schema_name 当作连接的数据库名。
 func normalizeSQLEAuditSchemaName(dbType, schemaName string) string {
-	if dbType != string(pkgConst.DBTypeSQLServer) {
+	if dbType != string(pkgConst.DBTypeSQLServer) && dbType != string(pkgConst.DBTypePostgreSQL) {
 		return schemaName
 	}
 	if idx := strings.Index(schemaName, "."); idx > 0 {

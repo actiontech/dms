@@ -644,6 +644,21 @@ func Test_normalizeSQLEAuditSchemaName(t *testing.T) {
 			schema:   "TestDB.sales",
 			expected: "TestDB",
 		},
+		"PostgreSQL database.public": {
+			dbType:   string(pkgConst.DBTypePostgreSQL),
+			schema:   "testdb.public",
+			expected: "testdb",
+		},
+		"PostgreSQL database.custom_schema": {
+			dbType:   string(pkgConst.DBTypePostgreSQL),
+			schema:   "testdb_pg_schema.app_schema",
+			expected: "testdb_pg_schema",
+		},
+		"PostgreSQL catalog only": {
+			dbType:   string(pkgConst.DBTypePostgreSQL),
+			schema:   "postgres",
+			expected: "postgres",
+		},
 		"MySQL schema unchanged": {
 			dbType:   string(pkgConst.DBTypeMySQL),
 			schema:   "app.db",
