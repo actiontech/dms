@@ -33,7 +33,7 @@ override RPM_USER_GROUP_NAME 	= actiontech
 override RPM_USER_NAME 			= actiontech-universe
 override LDFLAGS 				= -ldflags "-X 'main.Version=${GIT_VERSION}' -X 'main.gitCommitID=${GIT_COMMIT}' -X 'main.defaultRunUser=${RPM_USER_NAME}'"
 
-DMS_GO_COMPILER_IMAGE ?= golang:1.24.1
+DMS_GO_COMPILER_IMAGE ?= reg.actiontech.com/actiontech-dev/dms/golang:1.26.12-bullseye-cross
 RPM_BUILD_IMAGE ?= rpmbuild/centos7
 DOCKER_IMAGE_GO_SWAGGER = quay.io/goswagger/swagger
 DMS_UNIT_TEST_MYSQL_DB_CONTAINER = dms-mysql-unit-test-db
