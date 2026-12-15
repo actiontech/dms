@@ -19,6 +19,7 @@ func TestCheckDBTypeIfDataExportSupported_NewTypes(t *testing.T) {
 		"PolarDB For MySQL": true,
 		"ClickHouse":        true,
 		"MongoDB":           true,
+		"Redis":             true,
 	}
 	for dbType, expectedSupported := range newTypes {
 		t.Run(dbType, func(t *testing.T) {
@@ -90,7 +91,6 @@ func TestParseDBType_PolarDB(t *testing.T) {
 func TestCheckDBTypeIfDataExportSupported_UnsupportedTypes(t *testing.T) {
 	// 验证未支持的类型返回 false
 	unsupportedTypes := map[string]bool{
-		"Redis":     false,
 		"UnknownDB": false,
 		"":          false,
 	}

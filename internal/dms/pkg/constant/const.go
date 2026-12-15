@@ -319,6 +319,7 @@ var supportedDataExportDBTypes = map[DBType]struct{}{
 	DBTypeOceanBaseOracle: {},
 	DBTypeClickHouse:      {},
 	DBTypeMongoDB:         {},
+	DBTypeRedis:           {},
 }
 
 func CheckDBTypeIfDataExportSupported(dbtype string) bool {
