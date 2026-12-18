@@ -572,6 +572,23 @@ func (sqlWorkbenchService *SqlWorkbenchService) clearODCSession(dmsUserId string
 	delete(dmsUserIdODCSessionMap, dmsUserId)
 }
 
+// clearAllODCSessions 清空全部内存 ODC 会话，使下一次 /odc_query 重新登录并同步数据源
+func (sqlWorkbenchService *SqlWorkbenchService) clearAllODCSessions() {
+	odcSessionMutex.Lock()
+	defer odcSessionMutex.Unlock()
+
+	dmsUserIdODCSessionMap = make(map[string]odcSession)
+}
+
+// InvalidateODCSessionsOnDatasourceChange 数据源增删改后失效已登录用户的 ODC 会话缓存。
+// Login 在会话有效时会跳过 syncDatasources；失效后下次进入或刷新 SQL 工作台即可看到与 DMS 一致的列表。
+func (sqlWorkbenchService *SqlWorkbenchService) InvalidateODCSessionsOnDatasourceChange() {
+	sqlWorkbenchService.clearAllODCSessions()
+	if sqlWorkbenchService.log != nil {
+		sqlWorkbenchService.log.Infof("invalidated ODC session cache after DMS datasource change")
+	}
+}
+
 // CleanupOnDMSUserDelete 策略 B：删除 DMS 用户时清理 SqlWorkbench 缓存/会话并对 ODC 用户禁用（非删除）
 // B1–B3 缓存失败返回 error（阻断 DMS 删除）；B4 忽略不存在；B5 ODC 禁用失败仅记日志不返回 error。
 func (sqlWorkbenchService *SqlWorkbenchService) CleanupOnDMSUserDelete(ctx context.Context, dmsUserID, dmsUserName string) error {
@@ -981,6 +998,26 @@ func (sqlWorkbenchService *SqlWorkbenchService) updateDatasourceInSqlWorkbench(c
 	return nil
 }
 
+// isODCDatasourceAlreadyGone 判断 ODC 删除结果是否表示数据源已不存在（404 / NotFound）。
+func isODCDatasourceAlreadyGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "status code: 404") {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "NotFound") || strings.Contains(lower, "not found")
+}
+
+func (sqlWorkbenchService *SqlWorkbenchService) deleteSqlWorkbenchDatasourceCache(ctx context.Context, existingDatasource *biz.SqlWorkbenchDatasource) {
+	err := sqlWorkbenchService.sqlWorkbenchDatasourceRepo.DeleteSqlWorkbenchDatasourceCache(ctx, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose)
+	if err != nil {
+		sqlWorkbenchService.log.Errorf("Failed to delete datasource cache: %v", err)
+	}
+}
+
 // cleanupObsoleteDatasources 清理过时的数据源
 func (sqlWorkbenchService *SqlWorkbenchService) cleanupObsoleteDatasources(ctx context.Context, currentDBServices []*biz.DBService, existingDatasourceMap map[string]*biz.SqlWorkbenchDatasource, userCookie string, organizationID int64) error {
 	currentKeys := make(map[string]bool)
@@ -994,16 +1031,17 @@ func (sqlWorkbenchService *SqlWorkbenchService) cleanupObsoleteDatasources(ctx c
 			// 删除数据源
 			_, err := sqlWorkbenchService.client.DeleteDatasource(existingDatasource.SqlWorkbenchDatasourceID, userCookie, organizationID)
 			if err != nil {
+				if isODCDatasourceAlreadyGone(err) {
+					sqlWorkbenchService.log.Infof("ODC datasource %d already absent, removed DMS sql_workbench mapping dbService=%s user=%s purpose=%s: %v",
+						existingDatasource.SqlWorkbenchDatasourceID, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose, err)
+					sqlWorkbenchService.deleteSqlWorkbenchDatasourceCache(ctx, existingDatasource)
+					continue
+				}
 				sqlWorkbenchService.log.Errorf("Failed to delete datasource %d: %v", existingDatasource.SqlWorkbenchDatasourceID, err)
 				continue
 			}
 
-			// 删除缓存
-			err = sqlWorkbenchService.sqlWorkbenchDatasourceRepo.DeleteSqlWorkbenchDatasourceCache(ctx, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose)
-			if err != nil {
-				sqlWorkbenchService.log.Errorf("Failed to delete datasource cache: %v", err)
-			}
-
+			sqlWorkbenchService.deleteSqlWorkbenchDatasourceCache(ctx, existingDatasource)
 			sqlWorkbenchService.log.Infof("Successfully deleted obsolete datasource %d", existingDatasource.SqlWorkbenchDatasourceID)
 		}
 	}
