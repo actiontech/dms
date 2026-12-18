@@ -572,6 +572,23 @@ func (sqlWorkbenchService *SqlWorkbenchService) clearODCSession(dmsUserId string
 	delete(dmsUserIdODCSessionMap, dmsUserId)
 }
 
+// clearAllODCSessions 清空全部内存 ODC 会话，使下一次 /odc_query 重新登录并同步数据源
+func (sqlWorkbenchService *SqlWorkbenchService) clearAllODCSessions() {
+	odcSessionMutex.Lock()
+	defer odcSessionMutex.Unlock()
+
+	dmsUserIdODCSessionMap = make(map[string]odcSession)
+}
+
+// InvalidateODCSessionsOnDatasourceChange 数据源增删改后失效已登录用户的 ODC 会话缓存。
+// Login 在会话有效时会跳过 syncDatasources；失效后下次进入或刷新 SQL 工作台即可看到与 DMS 一致的列表。
+func (sqlWorkbenchService *SqlWorkbenchService) InvalidateODCSessionsOnDatasourceChange() {
+	sqlWorkbenchService.clearAllODCSessions()
+	if sqlWorkbenchService.log != nil {
+		sqlWorkbenchService.log.Infof("invalidated ODC session cache after DMS datasource change")
+	}
+}
+
 // CleanupOnDMSUserDelete 策略 B：删除 DMS 用户时清理 SqlWorkbench 缓存/会话并对 ODC 用户禁用（非删除）
 // B1–B3 缓存失败返回 error（阻断 DMS 删除）；B4 忽略不存在；B5 ODC 禁用失败仅记日志不返回 error。
 func (sqlWorkbenchService *SqlWorkbenchService) CleanupOnDMSUserDelete(ctx context.Context, dmsUserID, dmsUserName string) error {
