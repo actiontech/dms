@@ -318,11 +318,11 @@ func (d *DBServiceUsecase) createDBService(ctx context.Context, dbService *DBSer
 		return err
 	}
 
+	d.notifySqlWorkbenchDatasourceChanged()
 	err := d.pluginUsecase.AddDBServiceAfterHandle(ctx, dbService.UID)
 	if err != nil {
 		return fmt.Errorf("plugin handle after craete db_service err: %v", err)
 	}
-	d.notifySqlWorkbenchDatasourceChanged()
 	return nil
 }
 
@@ -623,12 +623,12 @@ func (d *DBServiceUsecase) DelDBService(ctx context.Context, dbServiceUid, curre
 		return fmt.Errorf("delete data service error: %v", err)
 	}
 
+	d.notifySqlWorkbenchDatasourceChanged()
 	err = d.pluginUsecase.DelDBServiceAfterHandle(ctx, ds.UID)
 	if err != nil {
 		return fmt.Errorf("plugin handle after delete db_service err: %v", err)
 	}
 
-	d.notifySqlWorkbenchDatasourceChanged()
 	return nil
 }
 
@@ -798,12 +798,12 @@ func (d *DBServiceUsecase) UpdateDBServiceByArgs(ctx context.Context, dbServiceU
 		return fmt.Errorf("update db service error: %v", err)
 	}
 
+	d.notifySqlWorkbenchDatasourceChanged()
 	err = d.pluginUsecase.UpdateDBServiceAfterHandle(ctx, ds.UID)
 	if err != nil {
 		return fmt.Errorf("plugin handle after update db_service err: %v", err)
 	}
 
-	d.notifySqlWorkbenchDatasourceChanged()
 	return nil
 }
 
