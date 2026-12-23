@@ -177,15 +177,33 @@ type MaskingTaskRepo interface {
 	ListMaskingTaskStatus(ctx context.Context, dbServiceUIDs []string) (map[string]bool, error)
 }
 
+// SqlWorkbenchDatasourceSync 数据源增删改后失效 ODC 会话，下次进入工作台触发同步
+type SqlWorkbenchDatasourceSync interface {
+	InvalidateODCSessionsOnDatasourceChange()
+}
+
 type DBServiceUsecase struct {
-	repo                      DBServiceRepo
-	maskingTaskRepo           MaskingTaskRepo
-	dmsProxyTargetRepo        ProxyTargetRepo
-	pluginUsecase             *PluginUsecase
-	opPermissionVerifyUsecase *OpPermissionVerifyUsecase
-	projectUsecase            *ProjectUsecase
-	environmentTagUsecase     *EnvironmentTagUsecase
-	log                       *utilLog.Helper
+	repo                       DBServiceRepo
+	maskingTaskRepo            MaskingTaskRepo
+	dmsProxyTargetRepo         ProxyTargetRepo
+	pluginUsecase              *PluginUsecase
+	opPermissionVerifyUsecase  *OpPermissionVerifyUsecase
+	projectUsecase             *ProjectUsecase
+	environmentTagUsecase      *EnvironmentTagUsecase
+	sqlWorkbenchDatasourceSync SqlWorkbenchDatasourceSync
+	log                        *utilLog.Helper
+}
+
+// SetSqlWorkbenchDatasourceSync 注入数据源变更后的 ODC 会话失效能力（由 apiserver 在 SqlWorkbenchService 就绪后接线）
+func (d *DBServiceUsecase) SetSqlWorkbenchDatasourceSync(sync SqlWorkbenchDatasourceSync) {
+	d.sqlWorkbenchDatasourceSync = sync
+}
+
+func (d *DBServiceUsecase) notifySqlWorkbenchDatasourceChanged() {
+	if d == nil || d.sqlWorkbenchDatasourceSync == nil {
+		return
+	}
+	d.sqlWorkbenchDatasourceSync.InvalidateODCSessionsOnDatasourceChange()
 }
 
 func NewDBServiceUsecase(log utilLog.Logger, repo DBServiceRepo, maskingTaskRepo MaskingTaskRepo, pluginUsecase *PluginUsecase, opPermissionVerifyUsecase *OpPermissionVerifyUsecase,
@@ -300,6 +318,7 @@ func (d *DBServiceUsecase) createDBService(ctx context.Context, dbService *DBSer
 		return err
 	}
 
+	d.notifySqlWorkbenchDatasourceChanged()
 	err := d.pluginUsecase.AddDBServiceAfterHandle(ctx, dbService.UID)
 	if err != nil {
 		return fmt.Errorf("plugin handle after craete db_service err: %v", err)
@@ -604,6 +623,7 @@ func (d *DBServiceUsecase) DelDBService(ctx context.Context, dbServiceUid, curre
 		return fmt.Errorf("delete data service error: %v", err)
 	}
 
+	d.notifySqlWorkbenchDatasourceChanged()
 	err = d.pluginUsecase.DelDBServiceAfterHandle(ctx, ds.UID)
 	if err != nil {
 		return fmt.Errorf("plugin handle after delete db_service err: %v", err)
@@ -778,6 +798,7 @@ func (d *DBServiceUsecase) UpdateDBServiceByArgs(ctx context.Context, dbServiceU
 		return fmt.Errorf("update db service error: %v", err)
 	}
 
+	d.notifySqlWorkbenchDatasourceChanged()
 	err = d.pluginUsecase.UpdateDBServiceAfterHandle(ctx, ds.UID)
 	if err != nil {
 		return fmt.Errorf("plugin handle after update db_service err: %v", err)

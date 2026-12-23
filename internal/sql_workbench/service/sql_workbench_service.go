@@ -62,6 +62,7 @@ type odcSession struct {
 var (
 	dmsUserIdODCSessionMap = make(map[string]odcSession)
 	odcSessionMutex        = &sync.Mutex{}
+	odcSessionGeneration   uint64
 	ensureUserLocks        sync.Map // accountName -> *sync.Mutex，串行化同账号 ensure，避免并发重置密码
 )
 
@@ -279,6 +280,9 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 			// 缓存不存在或会话无效，需要重新登录
 			sqlWorkbenchService.log.Debugf("No valid cached ODC session, performing login for user: %s", dmsUserId)
 
+			// 快照世代：删改失效会递增；本段 Login/sync 结束时世代变化则不得写回会话
+			sessionGeneration := sqlWorkbenchService.currentODCSessionGeneration()
+
 			// 1. 根据dmsUserId从数据库获取用户信息
 			user, err := sqlWorkbenchService.userUsecase.GetUser(c.Request().Context(), dmsUserId)
 			if err != nil {
@@ -314,12 +318,25 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 				sqlWorkbenchService.log.Errorf("Failed to sync datasources: %v", err)
 				return err
 			}
+			if currentGeneration := sqlWorkbenchService.currentODCSessionGeneration(); currentGeneration != sessionGeneration {
+				sqlWorkbenchService.log.Infof("ODC session generation changed during datasource sync, re-syncing for user: %s", dmsUserId)
+				sessionGeneration = currentGeneration
+				err = sqlWorkbenchService.syncDatasources(c.Request().Context(), user, sqlWorkbenchUser)
+				if err != nil {
+					sqlWorkbenchService.log.Errorf("Failed to re-sync datasources after generation change: %v", err)
+					return err
+				}
+			}
 
 			// 5. 调用登录接口进行登录，并且从登录接口的返回值中获取Cookie设置到c echo.Context的上下文中
-			jsessionID, xsrfToken, err := sqlWorkbenchService.loginSqlWorkbenchUser(c, user, dmsUserId, dmsToken)
+			jsessionID, xsrfToken, err := sqlWorkbenchService.loginSqlWorkbenchUser(c, user)
 			if err != nil {
 				sqlWorkbenchService.log.Errorf("Failed to login sql workbench user: %v", err)
 				return err
+			}
+
+			if !sqlWorkbenchService.setODCSessionIfGeneration(sessionGeneration, dmsUserId, dmsToken, jsessionID, xsrfToken) {
+				sqlWorkbenchService.log.Infof("skip caching ODC session for user %s: generation changed during login/sync", dmsUserId)
 			}
 
 			// 将新会话设置到请求中
@@ -488,8 +505,8 @@ func (sqlWorkbenchService *SqlWorkbenchService) createSqlWorkbenchUser(ctx conte
 }
 
 // loginSqlWorkbenchUser 使用SqlWorkbench用户登录并设置Cookie
-// 返回 jsessionID 和 xsrfToken，并缓存会话
-func (sqlWorkbenchService *SqlWorkbenchService) loginSqlWorkbenchUser(c echo.Context, dmsUser *biz.User, dmsUserId, dmsToken string) (string, string, error) {
+// 返回 jsessionID 和 xsrfToken；会话缓存由 Login 按世代决定是否写入
+func (sqlWorkbenchService *SqlWorkbenchService) loginSqlWorkbenchUser(c echo.Context, dmsUser *biz.User) (string, string, error) {
 	// 获取公钥
 	publicKey, err := sqlWorkbenchService.client.GetPublicKey()
 	if err != nil {
@@ -529,9 +546,6 @@ func (sqlWorkbenchService *SqlWorkbenchService) loginSqlWorkbenchUser(c echo.Con
 		Secure:   false,
 	})
 
-	// 缓存会话
-	sqlWorkbenchService.setODCSession(dmsUserId, dmsToken, jsessionID, xsrfToken)
-
 	sqlWorkbenchService.log.Infof("Successfully logged in sql workbench user %s", dmsUser.Name)
 	return jsessionID, xsrfToken, nil
 }
@@ -552,6 +566,12 @@ func (sqlWorkbenchService *SqlWorkbenchService) getODCSession(dmsUserId, dmsToke
 	return nil
 }
 
+func (sqlWorkbenchService *SqlWorkbenchService) currentODCSessionGeneration() uint64 {
+	odcSessionMutex.Lock()
+	defer odcSessionMutex.Unlock()
+	return odcSessionGeneration
+}
+
 // setODCSession 设置 ODC 会话缓存
 func (sqlWorkbenchService *SqlWorkbenchService) setODCSession(dmsUserId, dmsToken, jsessionID, xsrfToken string) {
 	odcSessionMutex.Lock()
@@ -564,12 +584,46 @@ func (sqlWorkbenchService *SqlWorkbenchService) setODCSession(dmsUserId, dmsToke
 	}
 }
 
+// setODCSessionIfGeneration 仅在世代未变时写入会话。失效后进行中的 Login 不得把删除前旧会话写回。
+func (sqlWorkbenchService *SqlWorkbenchService) setODCSessionIfGeneration(expectedGeneration uint64, dmsUserId, dmsToken, jsessionID, xsrfToken string) bool {
+	odcSessionMutex.Lock()
+	defer odcSessionMutex.Unlock()
+
+	if odcSessionGeneration != expectedGeneration {
+		return false
+	}
+	dmsUserIdODCSessionMap[dmsUserId] = odcSession{
+		dmsToken:   dmsToken,
+		jsessionID: jsessionID,
+		xsrfToken:  xsrfToken,
+	}
+	return true
+}
+
 // clearODCSession 清除 ODC 会话缓存
 func (sqlWorkbenchService *SqlWorkbenchService) clearODCSession(dmsUserId string) {
 	odcSessionMutex.Lock()
 	defer odcSessionMutex.Unlock()
 
 	delete(dmsUserIdODCSessionMap, dmsUserId)
+}
+
+// clearAllODCSessions 清空全部内存 ODC 会话，并递增世代，使进行中的 Login 无法写回旧会话。
+func (sqlWorkbenchService *SqlWorkbenchService) clearAllODCSessions() {
+	odcSessionMutex.Lock()
+	defer odcSessionMutex.Unlock()
+
+	dmsUserIdODCSessionMap = make(map[string]odcSession)
+	odcSessionGeneration++
+}
+
+// InvalidateODCSessionsOnDatasourceChange 数据源增删改后失效已登录用户的 ODC 会话缓存。
+// Login 在会话有效时会跳过 syncDatasources；失效后下次进入或刷新 SQL 工作台即可看到与 DMS 一致的列表。
+func (sqlWorkbenchService *SqlWorkbenchService) InvalidateODCSessionsOnDatasourceChange() {
+	sqlWorkbenchService.clearAllODCSessions()
+	if sqlWorkbenchService.log != nil {
+		sqlWorkbenchService.log.Infof("invalidated ODC session cache after DMS datasource change")
+	}
 }
 
 // CleanupOnDMSUserDelete 策略 B：删除 DMS 用户时清理 SqlWorkbench 缓存/会话并对 ODC 用户禁用（非删除）
@@ -981,6 +1035,26 @@ func (sqlWorkbenchService *SqlWorkbenchService) updateDatasourceInSqlWorkbench(c
 	return nil
 }
 
+// isODCDatasourceAlreadyGone 判断 ODC 删除结果是否表示数据源已不存在（404 / NotFound）。
+func isODCDatasourceAlreadyGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "status code: 404") {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "NotFound") || strings.Contains(lower, "not found")
+}
+
+func (sqlWorkbenchService *SqlWorkbenchService) deleteSqlWorkbenchDatasourceCache(ctx context.Context, existingDatasource *biz.SqlWorkbenchDatasource) {
+	err := sqlWorkbenchService.sqlWorkbenchDatasourceRepo.DeleteSqlWorkbenchDatasourceCache(ctx, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose)
+	if err != nil {
+		sqlWorkbenchService.log.Errorf("Failed to delete datasource cache: %v", err)
+	}
+}
+
 // cleanupObsoleteDatasources 清理过时的数据源
 func (sqlWorkbenchService *SqlWorkbenchService) cleanupObsoleteDatasources(ctx context.Context, currentDBServices []*biz.DBService, existingDatasourceMap map[string]*biz.SqlWorkbenchDatasource, userCookie string, organizationID int64) error {
 	currentKeys := make(map[string]bool)
@@ -994,16 +1068,17 @@ func (sqlWorkbenchService *SqlWorkbenchService) cleanupObsoleteDatasources(ctx c
 			// 删除数据源
 			_, err := sqlWorkbenchService.client.DeleteDatasource(existingDatasource.SqlWorkbenchDatasourceID, userCookie, organizationID)
 			if err != nil {
+				if isODCDatasourceAlreadyGone(err) {
+					sqlWorkbenchService.log.Infof("ODC datasource %d already absent, removed DMS sql_workbench mapping dbService=%s user=%s purpose=%s: %v",
+						existingDatasource.SqlWorkbenchDatasourceID, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose, err)
+					sqlWorkbenchService.deleteSqlWorkbenchDatasourceCache(ctx, existingDatasource)
+					continue
+				}
 				sqlWorkbenchService.log.Errorf("Failed to delete datasource %d: %v", existingDatasource.SqlWorkbenchDatasourceID, err)
 				continue
 			}
 
-			// 删除缓存
-			err = sqlWorkbenchService.sqlWorkbenchDatasourceRepo.DeleteSqlWorkbenchDatasourceCache(ctx, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose)
-			if err != nil {
-				sqlWorkbenchService.log.Errorf("Failed to delete datasource cache: %v", err)
-			}
-
+			sqlWorkbenchService.deleteSqlWorkbenchDatasourceCache(ctx, existingDatasource)
 			sqlWorkbenchService.log.Infof("Successfully deleted obsolete datasource %d", existingDatasource.SqlWorkbenchDatasourceID)
 		}
 	}
