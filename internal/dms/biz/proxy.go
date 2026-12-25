@@ -50,6 +50,10 @@ var ErrUnknownProxyScenario error = fmt.Errorf("unknown proxy scenairo")
 
 const ProxyTargetMetaKey = "prefixs"
 
+// echoMatchedProxyTargetContextKey stores the ProxyTarget chosen by Skipper
+// before echo/v4 v4.16.1 rewriteURL mutates c.Request().URL.Path.
+const echoMatchedProxyTargetContextKey = "dms.proxy.matched_target"
+
 func (p *ProxyTarget) GetProxyUrlPrefixs() []string {
 	ret, _ := p.Meta[ProxyTargetMetaKey].([]string)
 	return ret
@@ -264,6 +268,22 @@ func (d *DmsProxyUsecase) RemoveTarget(name string) bool {
 	return true
 }
 
+func proxyTargetFromContext(c echo.Context) *ProxyTarget {
+	if c == nil {
+		return nil
+	}
+	stored, _ := c.Get(echoMatchedProxyTargetContextKey).(*ProxyTarget)
+	return stored
+}
+
+func copyMiddlewareProxyTarget(t *ProxyTarget) *middleware.ProxyTarget {
+	return &middleware.ProxyTarget{
+		Name: t.Name,
+		URL:  t.URL,
+		Meta: t.Meta,
+	}
+}
+
 // Next 实现echo的ProxyBalancer接口，定义转发逻辑，echo会使用该转发逻辑进行转发
 func (d *DmsProxyUsecase) Next(c echo.Context) *middleware.ProxyTarget {
 	d.mutex.Lock()
@@ -271,15 +291,18 @@ func (d *DmsProxyUsecase) Next(c echo.Context) *middleware.ProxyTarget {
 
 	log := utilLog.NewHelper(d.logger, utilLog.WithMessageKey("biz.dmsproxy.Next"))
 
+	// echo/v4 v4.16.1 ProxyWithConfig rewrites URL before Next. Prefer the target
+	// recorded by Skipper on the original path; do not rematch rewritten Path.
+	if stored := proxyTargetFromContext(c); stored != nil {
+		log.Debugf("url: %s; proxy to context target: %s; proxy prefix: %v", c.Request().URL.Path, stored.Name, stored.Meta[ProxyTargetMetaKey])
+		return copyMiddlewareProxyTarget(stored)
+	}
+
 	for _, t := range d.targets {
 		for _, prefix := range t.GetProxyUrlPrefixs() {
 			if prefix != "" && strings.HasPrefix(c.Request().URL.Path, prefix) {
 				log.Debugf("url: %s; proxy to target: %s; proxy prefix: %v", c.Request().URL.Path, t.Name, t.Meta[ProxyTargetMetaKey])
-				return &middleware.ProxyTarget{
-					Name: t.Name,
-					URL:  t.URL,
-					Meta: t.Meta,
-				}
+				return copyMiddlewareProxyTarget(t)
 			}
 		}
 	}
@@ -288,11 +311,7 @@ func (d *DmsProxyUsecase) Next(c echo.Context) *middleware.ProxyTarget {
 	// 极端情况比如Skipper后，target列表发生了变动，则可能执行到这里，使用默认代理转发到自身作为兜底。
 	log.Debugf("proxy to default target")
 
-	return &middleware.ProxyTarget{
-		Name: d.defaultTargetSelf.Name,
-		URL:  d.defaultTargetSelf.URL,
-		Meta: d.defaultTargetSelf.Meta,
-	}
+	return copyMiddlewareProxyTarget(d.defaultTargetSelf)
 }
 
 // DmsProxyUsecase 实现了 middleware.ProxyBalancer 接口
@@ -308,13 +327,14 @@ func (d *DmsProxyUsecase) GetEchoProxyRewrite() map[string]string {
 	return d.rewrite
 }
 
-// 当无法匹配转发规则时，跳过转发
+// 当无法匹配转发规则时，跳过转发。命中时把目标写入 Context，供 rewrite 之后的 Next 使用。
 func (d *DmsProxyUsecase) Skipper(c echo.Context) bool {
 	d.mutex.RLock()
 	defer d.mutex.RUnlock()
 	for _, t := range d.targets {
 		for _, prefix := range t.GetProxyUrlPrefixs() {
 			if prefix != "" && strings.HasPrefix(c.Request().URL.Path, prefix) {
+				c.Set(echoMatchedProxyTargetContextKey, t)
 				return false
 			}
 		}
