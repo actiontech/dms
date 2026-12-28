@@ -813,6 +813,16 @@ func (ctl *DMSController) DelSession(c echo.Context) error {
 		}
 	}
 
+	// 无论本次是否读到访问令牌或刷新令牌，都让浏览器丢掉刷新令牌，避免登出后续期。
+	c.SetCookie(&http.Cookie{
+		Name:     constant.DMSRefreshToken,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+
 	// 记录登出操作
 	if userUid != "" {
 		user, err := ctl.DMS.UserUsecase.GetUser(c.Request().Context(), userUid)
