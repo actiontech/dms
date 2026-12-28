@@ -337,10 +337,7 @@ func (s *APIServer) initRouter() error {
 			sqlWorkbenchV1.Use(middleware.ProxyWithConfig(middleware.ProxyConfig{
 				Skipper:  middleware.DefaultSkipper,
 				Balancer: middleware.NewRandomBalancer(targets),
-				Rewrite: map[string]string{
-					"/odc_query":   "/",
-					"/odc_query/*": "/$1",
-				},
+				Rewrite:  sqlWorkbenchProxyRewrite(),
 			}))
 		}
 	}
