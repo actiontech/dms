@@ -52,32 +52,43 @@ func NewAPIServer(logger utilLog.Logger, opts *conf.DMSOptions) (*APIServer, err
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
-	e.HTTPErrorHandler = func(err error, c echo.Context) {
-		if c.Response().Committed {
-			return
-		}
-
-		message := err.Error()
-		statusCode := http.StatusBadRequest
-		respCode := int(apiError.BadRequestErr)
-		if httpErr, ok := err.(*echo.HTTPError); ok {
-			statusCode = httpErr.Code
-			respCode = httpErr.Code
-			if msg, ok := httpErr.Message.(string); ok && msg != "" {
-				message = msg
-			}
-		}
-
-		_ = c.JSON(statusCode, bV1.GenericResp{
-			Code:    respCode,
-			Message: message,
-		})
-	}
+	e.HTTPErrorHandler = handleAPIServerError
 	return &APIServer{
 		logger: logger,
 		opts:   opts,
 		echo:   e,
 	}, nil
+}
+
+func handleAPIServerError(err error, c echo.Context) {
+	if c.Response().Committed {
+		return
+	}
+
+	message := err.Error()
+	statusCode := http.StatusBadRequest
+	respCode := int(apiError.BadRequestErr)
+	if httpErr, ok := err.(*echo.HTTPError); ok {
+		statusCode = httpErr.Code
+		respCode = httpErr.Code
+		if msg, ok := httpErr.Message.(string); ok && msg != "" {
+			message = msg
+		}
+	}
+	statusCode = unauthorizedStatusCode(err, statusCode)
+	if statusCode == http.StatusUnauthorized {
+		respCode = http.StatusUnauthorized
+	}
+
+	if shouldRedirectSqlWorkbenchUnauthorized(c, statusCode) {
+		_ = c.Redirect(http.StatusFound, sqlWorkbenchLoginLocation(c))
+		return
+	}
+
+	_ = c.JSON(statusCode, bV1.GenericResp{
+		Code:    respCode,
+		Message: message,
+	})
 }
 
 func (s *APIServer) RunHttpServer(logger utilLog.Logger) error {

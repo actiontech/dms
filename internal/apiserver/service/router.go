@@ -428,7 +428,7 @@ func (s *APIServer) installMiddleware() error {
 			}
 			for _, notSkipPath := range notSkipJWTPaths {
 				if strings.HasSuffix(uri, notSkipPath) || strings.HasPrefix(uri, notSkipPath) {
-					return false
+					return allowSqlWorkbenchDocumentByRefreshToken(c)
 				}
 			}
 			// Non-DMS component's own uri
