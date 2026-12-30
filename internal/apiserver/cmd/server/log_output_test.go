@@ -2,11 +2,29 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+type writeCloserStub struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (s *writeCloserStub) Write(p []byte) (int, error) {
+	if s.closed {
+		return 0, errors.New("write on closed writer")
+	}
+	return s.Buffer.Write(p)
+}
+
+func (s *writeCloserStub) Close() error {
+	s.closed = true
+	return nil
+}
 
 func TestResolveLogOutput(t *testing.T) {
 	t.Run("default to file when empty", func(t *testing.T) {
@@ -78,9 +96,9 @@ func TestNewLogWriter(t *testing.T) {
 	})
 
 	t.Run("stdout mode writes only to stdout and does not create dir", func(t *testing.T) {
-		var buf bytes.Buffer
+		buf := &writeCloserStub{}
 		nonExistentDir := filepath.Join(t.TempDir(), "should-not-exist")
-		w, closeFn, err := newLogWriter(LogOutputStdout, nonExistentDir, "dms.log", 10, 1, &buf)
+		w, closeFn, err := newLogWriter(LogOutputStdout, nonExistentDir, "dms.log", 10, 1, buf)
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
@@ -93,6 +111,9 @@ func TestNewLogWriter(t *testing.T) {
 		if err := closeFn(); err != nil {
 			t.Fatalf("second close failed: %v", err)
 		}
+		if buf.closed {
+			t.Fatalf("expected stdout writer not to be closed")
+		}
 		if !strings.Contains(buf.String(), "hello stdout") {
 			t.Fatalf("stdout buffer missing log: %q", buf.String())
 		}
@@ -102,9 +123,9 @@ func TestNewLogWriter(t *testing.T) {
 	})
 
 	t.Run("both mode writes to stdout and file and close is safe", func(t *testing.T) {
-		var buf bytes.Buffer
+		buf := &writeCloserStub{}
 		dir := t.TempDir()
-		w, closeFn, err := newLogWriter(LogOutputBoth, dir, "dms.log", 10, 1, &buf)
+		w, closeFn, err := newLogWriter(LogOutputBoth, dir, "dms.log", 10, 1, buf)
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
@@ -117,8 +138,10 @@ func TestNewLogWriter(t *testing.T) {
 		if err := closeFn(); err != nil {
 			t.Fatalf("second close failed: %v", err)
 		}
-		// stdout writer remains usable after closeFn
-		if _, err := buf.WriteString("still writable\n"); err != nil {
+		if buf.closed {
+			t.Fatalf("expected stdout writer not to be closed")
+		}
+		if _, err := buf.Write([]byte("still writable\n")); err != nil {
 			t.Fatalf("stdout writer should remain usable after close: %v", err)
 		}
 		data, err := os.ReadFile(filepath.Join(dir, "dms.log"))

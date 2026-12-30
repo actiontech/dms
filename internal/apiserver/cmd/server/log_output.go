@@ -36,6 +36,15 @@ func resolveLogOutput(cfgOutput string) (string, error) {
 	}
 }
 
+func newRotateLogger(logPath, fileName string, maxSizeMB, maxBackups int) *rotate.Logger {
+	return &rotate.Logger{
+		Filename:   filepath.Join(logPath, fileName),
+		MaxSize:    maxSizeMB,
+		MaxBackups: maxBackups,
+		LocalTime:  true,
+	}
+}
+
 func newLogWriter(mode, logPath, fileName string, maxSizeMB, maxBackups int, stdout io.Writer) (io.Writer, func() error, error) {
 	if stdout == nil {
 		stdout = os.Stdout
@@ -46,20 +55,10 @@ func newLogWriter(mode, logPath, fileName string, maxSizeMB, maxBackups int, std
 	case LogOutputStdout:
 		return stdout, noopClose, nil
 	case LogOutputFile:
-		fileLogger := &rotate.Logger{
-			Filename:   filepath.Join(logPath, fileName),
-			MaxSize:    maxSizeMB,
-			MaxBackups: maxBackups,
-			LocalTime:  true,
-		}
+		fileLogger := newRotateLogger(logPath, fileName, maxSizeMB, maxBackups)
 		return fileLogger, fileLogger.Close, nil
 	case LogOutputBoth:
-		fileLogger := &rotate.Logger{
-			Filename:   filepath.Join(logPath, fileName),
-			MaxSize:    maxSizeMB,
-			MaxBackups: maxBackups,
-			LocalTime:  true,
-		}
+		fileLogger := newRotateLogger(logPath, fileName, maxSizeMB, maxBackups)
 		return io.MultiWriter(stdout, fileLogger), fileLogger.Close, nil
 	default:
 		return nil, nil, fmt.Errorf("invalid log output mode %q: must be one of %s, %s, %s", mode, LogOutputFile, LogOutputStdout, LogOutputBoth)
