@@ -16,6 +16,7 @@ dms:
       path: logs
       max_size_mb: 100
       max_backup_number: 10
+      output: file # file | stdout | both
   cloudbeaver:
     enable_https: false
     host: 127.0.0.1
