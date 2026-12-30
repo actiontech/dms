@@ -49,6 +49,7 @@ type ServiceOptions struct {
 		Path            string `yaml:"path"`
 		MaxSizeMB       int    `yaml:"max_size_mb"`
 		MaxBackupNumber int    `yaml:"max_backup_number"`
+		Output          string `yaml:"output"`
 	} `yaml:"log"`
 }
 

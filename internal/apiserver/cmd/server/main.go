@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/actiontech/dms/internal/pkg/locale"
@@ -25,7 +24,6 @@ import (
 	utilLog "github.com/actiontech/dms/pkg/dms-common/pkg/log"
 	kLog "github.com/go-kratos/kratos/v2/log"
 	"golang.org/x/sync/errgroup"
-	rotate "gopkg.in/natefinch/lumberjack.v2"
 )
 
 // go build -ldflags "-X main.Version=x.y.z"
@@ -133,12 +131,25 @@ func main() {
 		log.Fatal(err)
 	}
 
-	logger := kLog.With(kLog.NewFilter(pkgLog.NewStdLogger(&rotate.Logger{
-		Filename:   filepath.Join(opts.ServiceOpts.Log.Path, "dms.log"),
-		MaxSize:    opts.ServiceOpts.Log.MaxSizeMB, // megabytes
-		MaxBackups: opts.ServiceOpts.Log.MaxBackupNumber,
-		LocalTime:  true,
-	}, pkgLog.LogTimeLayout), kLog.FilterLevel(kLog.ParseLevel(opts.ServiceOpts.Log.Level))), "caller", kLog.DefaultCaller)
+	logOutput, err := resolveLogOutput(opts.ServiceOpts.Log.Output)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	logWriter, closeLog, err := newLogWriter(
+		logOutput,
+		opts.ServiceOpts.Log.Path,
+		"dms.log",
+		opts.ServiceOpts.Log.MaxSizeMB,
+		opts.ServiceOpts.Log.MaxBackupNumber,
+		os.Stdout,
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = closeLog() }()
+
+	logger := kLog.With(kLog.NewFilter(pkgLog.NewStdLogger(logWriter, pkgLog.LogTimeLayout), kLog.FilterLevel(kLog.ParseLevel(opts.ServiceOpts.Log.Level))), "caller", kLog.DefaultCaller)
 
 	if err := run(pkgLog.NewUtilLogWrapper(logger), opts); nil != err {
 		kLog.NewHelper(kLog.With(logger, "module", Name)).Fatalf("failed to run: %v", err)
