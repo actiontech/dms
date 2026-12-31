@@ -382,6 +382,40 @@ func decodeGzip(data []byte) string {
 	return string(gzipBytes)
 }
 
+const (
+	gzipSkipSqlePathPrefix      = "/sqle/v"
+	gzipSkipProvisionPathPrefix = "/provision/v"
+	gzipSkipCloudbeaverRootPath = "/sql_query"
+	gzipSkipOdcQueryRootPath    = "/odc_query"
+)
+
+func isExactPathOrSubPath(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+"/")
+}
+
+// gzipSkipper skips DMS gzip on reverse-proxy paths to avoid double compression.
+func (s *APIServer) gzipSkipper(c echo.Context) bool {
+	path := c.Request().URL.Path
+	if isExactPathOrSubPath(path, gzipSkipOdcQueryRootPath) {
+		return true
+	}
+	if isExactPathOrSubPath(path, gzipSkipCloudbeaverRootPath) {
+		return true
+	}
+	if strings.HasPrefix(path, gzipSkipSqlePathPrefix) || strings.HasPrefix(path, gzipSkipProvisionPathPrefix) {
+		return true
+	}
+	if s != nil && s.DMSController != nil && s.DMSController.DMS != nil {
+		if proxyUsecase := s.DMSController.DMS.DmsProxyUsecase; proxyUsecase != nil && !proxyUsecase.Skipper(c) {
+			return true
+		}
+		if gatewayUsecase := s.DMSController.DMS.GatewayUsecase; gatewayUsecase != nil && !gatewayUsecase.Skipper(c) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *APIServer) installMiddleware() error {
 	allowedMethods := []string{"GET", "POST", "PUT", "DELETE", "PATCH"}
 	s.echo.Use(func(allowedMethods []string) echo.MiddlewareFunc {
@@ -474,7 +508,7 @@ func (s *APIServer) installMiddleware() error {
 	}))
 
 	s.echo.Use(middleware.GzipWithConfig(middleware.GzipConfig{
-		Skipper: middleware.DefaultSkipper,
+		Skipper: s.gzipSkipper,
 		Level:   5,
 	}))
 
