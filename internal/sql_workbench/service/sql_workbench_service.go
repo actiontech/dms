@@ -312,8 +312,10 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 				}
 			}
 
-			// 4. 将DMS中的数据源同步给SqlWorkbench
-			err = sqlWorkbenchService.syncDatasources(c.Request().Context(), user, sqlWorkbenchUser)
+			// 4. 将DMS中的数据源同步给SqlWorkbench。整轮同步与浏览器请求取消解耦，不与单次映射落库共用 30s。
+			syncCtx, cancelSync := sqlWorkbenchDatasourceSyncContext(c.Request().Context())
+			err = sqlWorkbenchService.syncDatasources(syncCtx, user, sqlWorkbenchUser)
+			cancelSync()
 			if err != nil {
 				sqlWorkbenchService.log.Errorf("Failed to sync datasources: %v", err)
 				return err
@@ -321,7 +323,9 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 			if currentGeneration := sqlWorkbenchService.currentODCSessionGeneration(); currentGeneration != sessionGeneration {
 				sqlWorkbenchService.log.Infof("ODC session generation changed during datasource sync, re-syncing for user: %s", dmsUserId)
 				sessionGeneration = currentGeneration
-				err = sqlWorkbenchService.syncDatasources(c.Request().Context(), user, sqlWorkbenchUser)
+				resyncCtx, cancelResync := sqlWorkbenchDatasourceSyncContext(c.Request().Context())
+				err = sqlWorkbenchService.syncDatasources(resyncCtx, user, sqlWorkbenchUser)
+				cancelResync()
 				if err != nil {
 					sqlWorkbenchService.log.Errorf("Failed to re-sync datasources after generation change: %v", err)
 					return err
@@ -982,6 +986,9 @@ func (sqlWorkbenchService *SqlWorkbenchService) createDatasourceInSqlWorkbench(c
 	// 调用创建接口
 	createResp, err := sqlWorkbenchService.client.CreateDatasources(createReq, publicKey, userCookie, organizationID)
 	if err != nil {
+		if client.IsCreateDatasourceConflict(err) {
+			return sqlWorkbenchService.bindExistingDatasourceAfterConflict(ctx, dbService, sqlWorkbenchUser, publicKey, userCookie, organizationID, environmentID, createReq.Name)
+		}
 		return fmt.Errorf("failed to create datasource: %v", err)
 	}
 
@@ -994,13 +1001,68 @@ func (sqlWorkbenchService *SqlWorkbenchService) createDatasourceInSqlWorkbench(c
 		Purpose:                  dbService.AccountPurpose,
 	}
 
-	err = sqlWorkbenchService.sqlWorkbenchDatasourceRepo.SaveSqlWorkbenchDatasourceCache(ctx, datasourceCache)
+	err = sqlWorkbenchService.saveSqlWorkbenchDatasourceCache(ctx, datasourceCache)
 	if err != nil {
 		return fmt.Errorf("failed to save datasource cache: %v", err)
 	}
 
 	sqlWorkbenchService.log.Infof("Successfully created datasource %s (ID: %d)", dbService.Name, createResp.Data.ID)
 	return nil
+}
+
+// bindExistingDatasourceAfterConflict 创建冲突后按精确名称反查；仅唯一命中时绑定映射
+func (sqlWorkbenchService *SqlWorkbenchService) bindExistingDatasourceAfterConflict(ctx context.Context, dbService *biz.DBService, sqlWorkbenchUser *biz.SqlWorkbenchUser, publicKey, userCookie string, organizationID, environmentID int64, datasourceName string) error {
+	odcDatasource, err := sqlWorkbenchService.findExactSqlWorkbenchDatasource(datasourceName, userCookie, organizationID)
+	if err != nil {
+		return err
+	}
+
+	updateReq, err := sqlWorkbenchService.buildUpdateDatasourceRequest(ctx, dbService, environmentID)
+	if err != nil {
+		return fmt.Errorf("failed to build update datasource request after conflict: %v", err)
+	}
+	if _, err = sqlWorkbenchService.client.UpdateDatasource(odcDatasource.ID, updateReq, publicKey, userCookie, organizationID); err != nil {
+		return fmt.Errorf("failed to update existing datasource %d after conflict: %v", odcDatasource.ID, err)
+	}
+
+	datasourceCache := &biz.SqlWorkbenchDatasource{
+		DMSDBServiceID:           dbService.UID,
+		DMSUserID:                sqlWorkbenchUser.DMSUserID,
+		DMSDBServiceFingerprint:  sqlWorkbenchService.dbServiceUsecase.GetDBServiceFingerprint(dbService),
+		SqlWorkbenchDatasourceID: odcDatasource.ID,
+		Purpose:                  dbService.AccountPurpose,
+	}
+	if err = sqlWorkbenchService.saveSqlWorkbenchDatasourceCache(ctx, datasourceCache); err != nil {
+		return fmt.Errorf("failed to save datasource cache after conflict bind: %v", err)
+	}
+
+	sqlWorkbenchService.log.Infof("冲突反查并自动绑定 datasource %s to ODC ID %d for DMS dbService %s user %s",
+		datasourceName, odcDatasource.ID, dbService.UID, sqlWorkbenchUser.DMSUserID)
+	return nil
+}
+
+// findExactSqlWorkbenchDatasource 按数据源名精确匹配；0 条或多条均硬失败，禁止误绑
+func (sqlWorkbenchService *SqlWorkbenchService) findExactSqlWorkbenchDatasource(datasourceName, cookie string, organizationID int64) (*client.DataSource, error) {
+	listResp, err := sqlWorkbenchService.client.ListDatasources(datasourceName, cookie, organizationID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list sql workbench datasources for reverse lookup: %v", err)
+	}
+
+	matches := make([]client.DataSource, 0)
+	for _, ds := range listResp.Data.Contents {
+		if ds.Name == datasourceName {
+			matches = append(matches, ds)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		matched := matches[0]
+		return &matched, nil
+	case 0:
+		return nil, fmt.Errorf("sql workbench datasource conflict for %s: exact name match found 0", datasourceName)
+	default:
+		return nil, fmt.Errorf("sql workbench datasource conflict for %s: exact name match found %d, refuse bind", datasourceName, len(matches))
+	}
 }
 
 // updateDatasourceInSqlWorkbench 在SqlWorkbench中更新数据源
@@ -1026,7 +1088,7 @@ func (sqlWorkbenchService *SqlWorkbenchService) updateDatasourceInSqlWorkbench(c
 		Purpose:                  dbService.AccountPurpose,
 	}
 
-	err = sqlWorkbenchService.sqlWorkbenchDatasourceRepo.SaveSqlWorkbenchDatasourceCache(ctx, updatedDatasourceCache)
+	err = sqlWorkbenchService.saveSqlWorkbenchDatasourceCache(ctx, updatedDatasourceCache)
 	if err != nil {
 		return fmt.Errorf("failed to update datasource cache: %v", err)
 	}
@@ -1049,7 +1111,9 @@ func isODCDatasourceAlreadyGone(err error) bool {
 }
 
 func (sqlWorkbenchService *SqlWorkbenchService) deleteSqlWorkbenchDatasourceCache(ctx context.Context, existingDatasource *biz.SqlWorkbenchDatasource) {
-	err := sqlWorkbenchService.sqlWorkbenchDatasourceRepo.DeleteSqlWorkbenchDatasourceCache(ctx, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose)
+	persistCtx, cancel := datasourceCachePersistContext(ctx)
+	defer cancel()
+	err := sqlWorkbenchService.sqlWorkbenchDatasourceRepo.DeleteSqlWorkbenchDatasourceCache(persistCtx, existingDatasource.DMSDBServiceID, existingDatasource.DMSUserID, existingDatasource.Purpose)
 	if err != nil {
 		sqlWorkbenchService.log.Errorf("Failed to delete datasource cache: %v", err)
 	}
@@ -1117,6 +1181,25 @@ type datasourceBaseInfo struct {
 	DefaultSchema *string
 	Properties    interface{}
 	JDBCParams    map[string]interface{}
+}
+
+const sqlWorkbenchDatasourceCachePersistTimeout = 30 * time.Second
+const sqlWorkbenchDatasourceSyncTimeout = 5 * time.Minute
+
+// datasourceCachePersistContext 将单次映射落库与请求取消解耦，叠加 30s 独立超时。
+func datasourceCachePersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), sqlWorkbenchDatasourceCachePersistTimeout)
+}
+
+// sqlWorkbenchDatasourceSyncContext 将整轮数据源同步与请求取消解耦，叠加更宽松的整轮超时。
+func sqlWorkbenchDatasourceSyncContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), sqlWorkbenchDatasourceSyncTimeout)
+}
+
+func (sqlWorkbenchService *SqlWorkbenchService) saveSqlWorkbenchDatasourceCache(ctx context.Context, datasource *biz.SqlWorkbenchDatasource) error {
+	persistCtx, cancel := datasourceCachePersistContext(ctx)
+	defer cancel()
+	return sqlWorkbenchService.sqlWorkbenchDatasourceRepo.SaveSqlWorkbenchDatasourceCache(persistCtx, datasource)
 }
 
 const (

@@ -397,14 +397,19 @@ func (c *SqlWorkbenchClient) CreateDatasources(datasource CreateDatasourceReques
 		return nil, fmt.Errorf("failed to read create datasource response: %v", err)
 	}
 
+	var createDatasourceResp CreateDatasourceResponse
+	_ = json.Unmarshal(body, &createDatasourceResp)
+
 	// 检查HTTP状态码
 	if resp.StatusCode != http.StatusOK {
 		c.log.Errorf("Create datasource failed with status code: %d, response: %s", resp.StatusCode, string(body))
+		if isCreateDatasourceDuplicatedResponse(body, &createDatasourceResp) {
+			return nil, newCreateDatasourceConflictError(resp.StatusCode, &createDatasourceResp, body)
+		}
 		return nil, fmt.Errorf("create datasource failed with status code: %d, response: %s", resp.StatusCode, string(body))
 	}
 
-	// 解析响应
-	var createDatasourceResp CreateDatasourceResponse
+	// 解析响应（HTTP 200 时要求结构合法）
 	if err := json.Unmarshal(body, &createDatasourceResp); err != nil {
 		c.log.Errorf("Failed to parse create datasource response: %v", err)
 		return nil, fmt.Errorf("failed to parse create datasource response: %v", err)
@@ -417,6 +422,9 @@ func (c *SqlWorkbenchClient) CreateDatasources(datasource CreateDatasourceReques
 			errorMsg = *createDatasourceResp.Message
 		}
 		c.log.Errorf("Create datasource failed: %s", errorMsg)
+		if isCreateDatasourceDuplicatedResponse(body, &createDatasourceResp) {
+			return nil, newCreateDatasourceConflictError(resp.StatusCode, &createDatasourceResp, body)
+		}
 		return nil, fmt.Errorf("create datasource failed: %s", errorMsg)
 	}
 
@@ -707,6 +715,156 @@ func isCreateUsersDuplicatedResponse(statusCode int, body []byte, resp *CreateUs
 	}
 	_ = statusCode
 	return false
+}
+
+// CreateDatasourceConflictError 表示 ODC 侧数据源已存在冲突，调用方可走精确名称反查绑定
+type CreateDatasourceConflictError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *CreateDatasourceConflictError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("create datasource conflict: %s", e.Message)
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("create datasource conflict: code=%s status=%d", e.Code, e.StatusCode)
+	}
+	return fmt.Sprintf("create datasource conflict: status=%d", e.StatusCode)
+}
+
+// IsCreateDatasourceConflict 判断错误是否为数据源已存在冲突（DuplicatedExists）
+func IsCreateDatasourceConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	var conflict *CreateDatasourceConflictError
+	if errors.As(err, &conflict) {
+		return true
+	}
+	return strings.Contains(err.Error(), "DuplicatedExists")
+}
+
+func newCreateDatasourceConflictError(statusCode int, resp *CreateDatasourceResponse, body []byte) *CreateDatasourceConflictError {
+	err := &CreateDatasourceConflictError{StatusCode: statusCode}
+	if resp != nil {
+		if resp.Code != nil {
+			err.Code = *resp.Code
+		}
+		if resp.Message != nil {
+			err.Message = *resp.Message
+		}
+	}
+	if err.Message == "" {
+		err.Message = string(body)
+	}
+	return err
+}
+
+func isCreateDatasourceDuplicatedResponse(body []byte, resp *CreateDatasourceResponse) bool {
+	if resp != nil && resp.Code != nil && strings.Contains(*resp.Code, "DuplicatedExists") {
+		return true
+	}
+	return strings.Contains(string(body), "DuplicatedExists")
+}
+
+const listDatasourcesPageSize = 100
+const listDatasourcesMaxPages = 50
+
+// ListDatasources 按 fuzzySearchKeyword 翻页查询 ODC 数据源列表并合并 Contents。
+// 对外签名保持不变。超过最大页数时返回明确错误，禁止静默截断。
+func (c *SqlWorkbenchClient) ListDatasources(fuzzySearchKeyword string, cookie string, organizationID int64) (*ListDatasourcesResponse, error) {
+	c.log.Infof("Attempting to list datasources by fuzzySearchKeyword: %s", fuzzySearchKeyword)
+
+	var merged []DataSource
+	var lastResp *ListDatasourcesResponse
+	for page := 1; ; page++ {
+		if page > listDatasourcesMaxPages {
+			c.log.Errorf("List datasources exceeded max pages %d for fuzzySearchKeyword %s", listDatasourcesMaxPages, fuzzySearchKeyword)
+			return nil, fmt.Errorf("list datasources exceeded max pages %d", listDatasourcesMaxPages)
+		}
+
+		pageResp, err := c.listDatasourcesByPage(fuzzySearchKeyword, cookie, organizationID, page)
+		if err != nil {
+			return nil, err
+		}
+		lastResp = pageResp
+
+		contents := pageResp.Data.Contents
+		if len(contents) == 0 {
+			break
+		}
+		merged = append(merged, contents...)
+
+		totalPages := pageResp.Data.Page.TotalPages
+		if totalPages > 0 {
+			if page >= totalPages {
+				break
+			}
+			continue
+		}
+		if len(contents) < listDatasourcesPageSize {
+			break
+		}
+	}
+
+	if lastResp == nil {
+		return nil, fmt.Errorf("list datasources returned no response")
+	}
+	lastResp.Data.Contents = merged
+	c.log.Infof("Successfully listed %d datasources for fuzzySearchKeyword %s", len(merged), fuzzySearchKeyword)
+	return lastResp, nil
+}
+
+func (c *SqlWorkbenchClient) listDatasourcesByPage(fuzzySearchKeyword string, cookie string, organizationID int64, page int) (*ListDatasourcesResponse, error) {
+	listDatasourcesURL := fmt.Sprintf("%s/api/v2/datasource/datasources?currentOrganizationId=%d&fuzzySearchKeyword=%s&page=%d&size=%d",
+		c.baseURL, organizationID, url.QueryEscape(fuzzySearchKeyword), page, listDatasourcesPageSize)
+
+	req, err := http.NewRequest("GET", listDatasourcesURL, nil)
+	if err != nil {
+		c.log.Errorf("Failed to create list datasources request: %v", err)
+		return nil, fmt.Errorf("failed to create list datasources request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("X-Xsrf-Token", c.ExtractCookieValue(cookie, "XSRF-TOKEN"))
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		c.log.Errorf("Failed to send list datasources request: %v", err)
+		return nil, fmt.Errorf("failed to send list datasources request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		c.log.Errorf("Failed to read list datasources response: %v", err)
+		return nil, fmt.Errorf("failed to read list datasources response: %v", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		c.log.Errorf("List datasources failed with status code: %d, response: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("list datasources failed with status code: %d", resp.StatusCode)
+	}
+
+	var listDatasourcesResp ListDatasourcesResponse
+	if err := json.Unmarshal(body, &listDatasourcesResp); err != nil {
+		c.log.Errorf("Failed to parse list datasources response: %v", err)
+		return nil, fmt.Errorf("failed to parse list datasources response: %v", err)
+	}
+
+	if !listDatasourcesResp.Successful {
+		errorMsg := "list datasources failed"
+		if listDatasourcesResp.Message != nil {
+			errorMsg = *listDatasourcesResp.Message
+		}
+		c.log.Errorf("List datasources failed: %s", errorMsg)
+		return nil, fmt.Errorf("list datasources failed: %s", errorMsg)
+	}
+
+	return &listDatasourcesResp, nil
 }
 
 // ListUsers 按 accountName 查询 ODC 用户列表
@@ -1355,6 +1513,30 @@ type DataSource struct {
 	UserRole             *string                `json:"userRole"`
 	Username             string                 `json:"username"`
 	VisibleScope         string                 `json:"visibleScope"`
+}
+
+// ListDatasourcesPage 解析 ODC 列表分页元数据
+type ListDatasourcesPage struct {
+	TotalPages    int   `json:"totalPages"`
+	TotalElements int64 `json:"totalElements"`
+}
+
+// ListDatasourcesResponse 查询数据源列表响应
+type ListDatasourcesResponse struct {
+	Data struct {
+		Contents []DataSource        `json:"contents"`
+		Page     ListDatasourcesPage `json:"page"`
+	} `json:"data"`
+	DurationMillis int64       `json:"durationMillis"`
+	HTTPStatus     string      `json:"httpStatus"`
+	RequestID      string      `json:"requestId"`
+	Server         string      `json:"server"`
+	Successful     bool        `json:"successful"`
+	Timestamp      float64     `json:"timestamp"`
+	TraceID        string      `json:"traceId"`
+	Code           *string     `json:"code,omitempty"`
+	Message        *string     `json:"message,omitempty"`
+	Error          interface{} `json:"error,omitempty"`
 }
 
 // CreateDatasourceResponse 创建数据源响应结构
