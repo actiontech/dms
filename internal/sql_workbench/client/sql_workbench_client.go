@@ -770,13 +770,56 @@ func isCreateDatasourceDuplicatedResponse(body []byte, resp *CreateDatasourceRes
 }
 
 const listDatasourcesPageSize = 100
+const listDatasourcesMaxPages = 50
 
-// ListDatasources 按 fuzzySearchKeyword 查询 ODC 数据源列表
+// ListDatasources 按 fuzzySearchKeyword 翻页查询 ODC 数据源列表并合并 Contents。
+// 对外签名保持不变。超过最大页数时返回明确错误，禁止静默截断。
 func (c *SqlWorkbenchClient) ListDatasources(fuzzySearchKeyword string, cookie string, organizationID int64) (*ListDatasourcesResponse, error) {
 	c.log.Infof("Attempting to list datasources by fuzzySearchKeyword: %s", fuzzySearchKeyword)
 
-	listDatasourcesURL := fmt.Sprintf("%s/api/v2/datasource/datasources?currentOrganizationId=%d&fuzzySearchKeyword=%s&page=1&size=%d",
-		c.baseURL, organizationID, url.QueryEscape(fuzzySearchKeyword), listDatasourcesPageSize)
+	var merged []DataSource
+	var lastResp *ListDatasourcesResponse
+	for page := 1; ; page++ {
+		if page > listDatasourcesMaxPages {
+			c.log.Errorf("List datasources exceeded max pages %d for fuzzySearchKeyword %s", listDatasourcesMaxPages, fuzzySearchKeyword)
+			return nil, fmt.Errorf("list datasources exceeded max pages %d", listDatasourcesMaxPages)
+		}
+
+		pageResp, err := c.listDatasourcesByPage(fuzzySearchKeyword, cookie, organizationID, page)
+		if err != nil {
+			return nil, err
+		}
+		lastResp = pageResp
+
+		contents := pageResp.Data.Contents
+		if len(contents) == 0 {
+			break
+		}
+		merged = append(merged, contents...)
+
+		totalPages := pageResp.Data.Page.TotalPages
+		if totalPages > 0 {
+			if page >= totalPages {
+				break
+			}
+			continue
+		}
+		if len(contents) < listDatasourcesPageSize {
+			break
+		}
+	}
+
+	if lastResp == nil {
+		return nil, fmt.Errorf("list datasources returned no response")
+	}
+	lastResp.Data.Contents = merged
+	c.log.Infof("Successfully listed %d datasources for fuzzySearchKeyword %s", len(merged), fuzzySearchKeyword)
+	return lastResp, nil
+}
+
+func (c *SqlWorkbenchClient) listDatasourcesByPage(fuzzySearchKeyword string, cookie string, organizationID int64, page int) (*ListDatasourcesResponse, error) {
+	listDatasourcesURL := fmt.Sprintf("%s/api/v2/datasource/datasources?currentOrganizationId=%d&fuzzySearchKeyword=%s&page=%d&size=%d",
+		c.baseURL, organizationID, url.QueryEscape(fuzzySearchKeyword), page, listDatasourcesPageSize)
 
 	req, err := http.NewRequest("GET", listDatasourcesURL, nil)
 	if err != nil {
@@ -821,7 +864,6 @@ func (c *SqlWorkbenchClient) ListDatasources(fuzzySearchKeyword string, cookie s
 		return nil, fmt.Errorf("list datasources failed: %s", errorMsg)
 	}
 
-	c.log.Infof("Successfully listed %d datasources for fuzzySearchKeyword %s", len(listDatasourcesResp.Data.Contents), fuzzySearchKeyword)
 	return &listDatasourcesResp, nil
 }
 
@@ -1473,10 +1515,17 @@ type DataSource struct {
 	VisibleScope         string                 `json:"visibleScope"`
 }
 
+// ListDatasourcesPage 解析 ODC 列表分页元数据
+type ListDatasourcesPage struct {
+	TotalPages    int   `json:"totalPages"`
+	TotalElements int64 `json:"totalElements"`
+}
+
 // ListDatasourcesResponse 查询数据源列表响应
 type ListDatasourcesResponse struct {
 	Data struct {
-		Contents []DataSource `json:"contents"`
+		Contents []DataSource        `json:"contents"`
+		Page     ListDatasourcesPage `json:"page"`
 	} `json:"data"`
 	DurationMillis int64       `json:"durationMillis"`
 	HTTPStatus     string      `json:"httpStatus"`

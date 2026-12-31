@@ -124,10 +124,160 @@ func TestListDatasources_sendsPagingAndKeyword(t *testing.T) {
 	if gotQuery.Get("size") != "100" {
 		t.Fatalf("size=%q, want 100", gotQuery.Get("size"))
 	}
+	if gotQuery.Get("page") != "1" {
+		t.Fatalf("page=%q, want 1", gotQuery.Get("page"))
+	}
 	if len(resp.Data.Contents) != 1 || resp.Data.Contents[0].ID != 1 {
 		t.Fatalf("unexpected list contents: %#v", resp.Data.Contents)
 	}
 	if !strings.Contains(gotQuery.Encode(), "fuzzySearchKeyword") {
 		t.Fatal("expected fuzzySearchKeyword in query")
+	}
+}
+
+func makeDatasourceContents(prefix string, count int, startID int) []map[string]interface{} {
+	contents := make([]map[string]interface{}, 0, count)
+	for i := 0; i < count; i++ {
+		contents = append(contents, map[string]interface{}{
+			"id":   startID + i,
+			"name": fmt.Sprintf("%s-%d", prefix, startID+i),
+		})
+	}
+	return contents
+}
+
+func TestListDatasources_mergesTwoPagesAndSecondPageExactMatchIsUnique(t *testing.T) {
+	const exactName = "default:mysql57-test"
+	seenPages := make([]string, 0, 2)
+	cli := newTestSqlWorkbenchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		page := r.URL.Query().Get("page")
+		seenPages = append(seenPages, page)
+		w.Header().Set("Content-Type", "application/json")
+		switch page {
+		case "1":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": true,
+				"data": map[string]interface{}{
+					"contents": []map[string]interface{}{
+						{"id": 9, "name": "default:other"},
+					},
+					"page": map[string]interface{}{
+						"totalPages":    2,
+						"totalElements": 2,
+					},
+				},
+			})
+		case "2":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": true,
+				"data": map[string]interface{}{
+					"contents": []map[string]interface{}{
+						{"id": 1, "name": exactName},
+					},
+					"page": map[string]interface{}{
+						"totalPages":    2,
+						"totalElements": 2,
+					},
+				},
+			})
+		default:
+			t.Errorf("unexpected page %s", page)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+
+	resp, err := cli.ListDatasources(exactName, "JSESSIONID=s; XSRF-TOKEN=x", 10001)
+	if err != nil {
+		t.Fatalf("ListDatasources: %v", err)
+	}
+	if len(seenPages) != 2 || seenPages[0] != "1" || seenPages[1] != "2" {
+		t.Fatalf("expected fetch page 1 then 2, got %#v", seenPages)
+	}
+	if len(resp.Data.Contents) != 2 {
+		t.Fatalf("expected merged 2 contents, got %#v", resp.Data.Contents)
+	}
+	if resp.Data.Page.TotalPages != 2 || resp.Data.Page.TotalElements != 2 {
+		t.Fatalf("expected page metadata parsed, got %#v", resp.Data.Page)
+	}
+
+	matches := 0
+	var matchedID int64
+	for _, ds := range resp.Data.Contents {
+		if ds.Name == exactName {
+			matches++
+			matchedID = ds.ID
+		}
+	}
+	if matches != 1 || matchedID != 1 {
+		t.Fatalf("page 2 exact match must be uniquely hit, matches=%d id=%d contents=%#v", matches, matchedID, resp.Data.Contents)
+	}
+}
+
+func TestListDatasources_stopsWhenNoPageMetadataAndLastPageShorterThanSize(t *testing.T) {
+	seenPages := make([]string, 0, 3)
+	cli := newTestSqlWorkbenchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		seenPages = append(seenPages, page)
+		w.Header().Set("Content-Type", "application/json")
+		switch page {
+		case "1":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": true,
+				"data": map[string]interface{}{
+					"contents": makeDatasourceContents("ds", listDatasourcesPageSize, 1),
+				},
+			})
+		case "2":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"successful": true,
+				"data": map[string]interface{}{
+					"contents": []map[string]interface{}{
+						{"id": 200, "name": "ds-200"},
+					},
+				},
+			})
+		default:
+			t.Errorf("must stop after short last page, got page %s", page)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+
+	resp, err := cli.ListDatasources("ds", "JSESSIONID=s; XSRF-TOKEN=x", 10001)
+	if err != nil {
+		t.Fatalf("ListDatasources: %v", err)
+	}
+	if len(seenPages) != 2 {
+		t.Fatalf("expected 2 pages without page metadata, got %#v", seenPages)
+	}
+	if len(resp.Data.Contents) != listDatasourcesPageSize+1 {
+		t.Fatalf("expected merged %d contents, got %d", listDatasourcesPageSize+1, len(resp.Data.Contents))
+	}
+}
+
+func TestListDatasources_exceedMaxPagesReturnsError(t *testing.T) {
+	requestCount := 0
+	cli := newTestSqlWorkbenchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"successful": true,
+			"data": map[string]interface{}{
+				"contents": makeDatasourceContents("ds", listDatasourcesPageSize, 1),
+			},
+		})
+	})
+
+	resp, err := cli.ListDatasources("ds", "JSESSIONID=s; XSRF-TOKEN=x", 10001)
+	if err == nil {
+		t.Fatalf("expected max pages error, got truncated list %#v", resp)
+	}
+	if !strings.Contains(err.Error(), "exceeded max pages") {
+		t.Fatalf("expected explicit max pages error, got %v", err)
+	}
+	if requestCount != listDatasourcesMaxPages {
+		t.Fatalf("expected %d page requests before error, got %d", listDatasourcesMaxPages, requestCount)
 	}
 }

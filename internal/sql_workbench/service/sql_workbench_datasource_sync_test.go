@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/actiontech/dms/internal/dms/biz"
 	"github.com/actiontech/dms/internal/sql_workbench/client"
@@ -336,5 +338,105 @@ func Test_datasourceCachePersistContext_withoutCancelKeepsDeadline(t *testing.T)
 	}
 	if _, ok := persistCtx.Deadline(); !ok {
 		t.Fatal("detached persist ctx must have independent timeout")
+	}
+}
+
+func Test_findExactSqlWorkbenchDatasource_secondPageExactMatchUniqueHit(t *testing.T) {
+	repo := &recordingSqlWorkbenchDatasourceRepo{}
+	logBuf := &bytes.Buffer{}
+	svc := newDatasourceSyncTestService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected method %s", r.Method)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		switch page {
+		case "1":
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"successful": true,
+				"data": map[string]interface{}{
+					"contents": []map[string]interface{}{
+						{"id": 9, "name": "default:other"},
+					},
+					"page": map[string]interface{}{
+						"totalPages":    2,
+						"totalElements": 2,
+					},
+				},
+			})
+		case "2":
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"successful": true,
+				"data": map[string]interface{}{
+					"contents": []map[string]interface{}{
+						{"id": 1, "name": datasourceSyncTestName},
+					},
+					"page": map[string]interface{}{
+						"totalPages":    2,
+						"totalElements": 2,
+					},
+				},
+			})
+		default:
+			t.Errorf("unexpected page %s", page)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}, repo, logBuf)
+
+	got, err := svc.findExactSqlWorkbenchDatasource(datasourceSyncTestName, datasourceSyncTestCookie, 10001)
+	if err != nil {
+		t.Fatalf("page 2 exact match must uniquely hit, got %v", err)
+	}
+	if got == nil || got.ID != 1 || got.Name != datasourceSyncTestName {
+		t.Fatalf("unexpected exact match: %#v", got)
+	}
+}
+
+func Test_Login_syncDatasourcesContextDetachedAndNotSharedWithPersistTimeout(t *testing.T) {
+	src, err := os.ReadFile("sql_workbench_service.go")
+	if err != nil {
+		t.Fatalf("read Login source: %v", err)
+	}
+	text := string(src)
+	if !strings.Contains(text, "syncCtx, cancelSync := sqlWorkbenchDatasourceSyncContext(c.Request().Context())") {
+		t.Fatal("Login() must pass sqlWorkbenchDatasourceSyncContext to round syncDatasources")
+	}
+	if !strings.Contains(text, "resyncCtx, cancelResync := sqlWorkbenchDatasourceSyncContext(c.Request().Context())") {
+		t.Fatal("Login() re-sync must also use sqlWorkbenchDatasourceSyncContext")
+	}
+	if strings.Contains(text, "syncCtx, cancelSync := datasourceCachePersistContext(c.Request().Context())") {
+		t.Fatal("Login() round sync must not reuse 30s persist context")
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	syncCtx, syncCancel := sqlWorkbenchDatasourceSyncContext(reqCtx)
+	defer syncCancel()
+	if syncCtx.Err() != nil {
+		t.Fatalf("Login() round sync ctx must ignore canceled request, got %v", syncCtx.Err())
+	}
+	syncDeadline, ok := syncCtx.Deadline()
+	if !ok {
+		t.Fatal("Login() round sync ctx must have bounded timeout, must not hang forever")
+	}
+	syncRemain := time.Until(syncDeadline)
+	if syncRemain <= sqlWorkbenchDatasourceCachePersistTimeout {
+		t.Fatalf("Login() round sync timeout %s must not share 30s persist timeout", syncRemain)
+	}
+	if syncRemain > sqlWorkbenchDatasourceSyncTimeout+time.Second {
+		t.Fatalf("Login() round sync timeout %s exceeds %s", syncRemain, sqlWorkbenchDatasourceSyncTimeout)
+	}
+
+	persistCtx, persistCancel := datasourceCachePersistContext(reqCtx)
+	defer persistCancel()
+	persistDeadline, ok := persistCtx.Deadline()
+	if !ok {
+		t.Fatal("single persist ctx must keep 30s timeout")
+	}
+	persistRemain := time.Until(persistDeadline)
+	if persistRemain > sqlWorkbenchDatasourceCachePersistTimeout || persistRemain < sqlWorkbenchDatasourceCachePersistTimeout-2*time.Second {
+		t.Fatalf("single persist timeout must stay 30s, got %s", persistRemain)
 	}
 }

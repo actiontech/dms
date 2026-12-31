@@ -312,8 +312,8 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 				}
 			}
 
-			// 4. 将DMS中的数据源同步给SqlWorkbench。映射落库与浏览器请求取消解耦。
-			syncCtx, cancelSync := datasourceCachePersistContext(c.Request().Context())
+			// 4. 将DMS中的数据源同步给SqlWorkbench。整轮同步与浏览器请求取消解耦，不与单次映射落库共用 30s。
+			syncCtx, cancelSync := sqlWorkbenchDatasourceSyncContext(c.Request().Context())
 			err = sqlWorkbenchService.syncDatasources(syncCtx, user, sqlWorkbenchUser)
 			cancelSync()
 			if err != nil {
@@ -323,7 +323,7 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 			if currentGeneration := sqlWorkbenchService.currentODCSessionGeneration(); currentGeneration != sessionGeneration {
 				sqlWorkbenchService.log.Infof("ODC session generation changed during datasource sync, re-syncing for user: %s", dmsUserId)
 				sessionGeneration = currentGeneration
-				resyncCtx, cancelResync := datasourceCachePersistContext(c.Request().Context())
+				resyncCtx, cancelResync := sqlWorkbenchDatasourceSyncContext(c.Request().Context())
 				err = sqlWorkbenchService.syncDatasources(resyncCtx, user, sqlWorkbenchUser)
 				cancelResync()
 				if err != nil {
@@ -1184,10 +1184,16 @@ type datasourceBaseInfo struct {
 }
 
 const sqlWorkbenchDatasourceCachePersistTimeout = 30 * time.Second
+const sqlWorkbenchDatasourceSyncTimeout = 5 * time.Minute
 
-// datasourceCachePersistContext 将映射落库与请求取消解耦，叠加独立超时。
+// datasourceCachePersistContext 将单次映射落库与请求取消解耦，叠加 30s 独立超时。
 func datasourceCachePersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), sqlWorkbenchDatasourceCachePersistTimeout)
+}
+
+// sqlWorkbenchDatasourceSyncContext 将整轮数据源同步与请求取消解耦，叠加更宽松的整轮超时。
+func sqlWorkbenchDatasourceSyncContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), sqlWorkbenchDatasourceSyncTimeout)
 }
 
 func (sqlWorkbenchService *SqlWorkbenchService) saveSqlWorkbenchDatasourceCache(ctx context.Context, datasource *biz.SqlWorkbenchDatasource) error {
