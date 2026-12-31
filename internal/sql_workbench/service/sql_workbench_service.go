@@ -239,6 +239,23 @@ func (sqlWorkbenchService *SqlWorkbenchService) GetRootUri() string {
 	return SQL_WORKBENCH_URL
 }
 
+func resolveSqlWorkbenchLoginUserID(c echo.Context, dmsToken string) (string, error) {
+	if dmsToken != "" {
+		dmsUserId, err := jwt.ParseUidFromJwtTokenStr(dmsToken)
+		if err == nil {
+			return dmsUserId, nil
+		}
+		if uid, ctxErr := jwt.GetUserUidStrFromContext(c); ctxErr == nil && uid != "" {
+			return uid, nil
+		}
+		return "", echo.NewHTTPError(http.StatusUnauthorized, fmt.Sprintf("parse dms user uid from token err: %v", err))
+	}
+	if uid, err := jwt.GetUserUidStrFromContext(c); err == nil && uid != "" {
+		return uid, nil
+	}
+	return "", echo.NewHTTPError(http.StatusUnauthorized, "dms user token is empty")
+}
+
 func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
@@ -251,15 +268,13 @@ func (sqlWorkbenchService *SqlWorkbenchService) Login() echo.MiddlewareFunc {
 				}
 			}
 
-			if dmsToken == "" {
-				sqlWorkbenchService.log.Errorf("dmsToken is empty")
-				return fmt.Errorf("dms user token is empty")
-			}
-
-			dmsUserId, err := jwt.ParseUidFromJwtTokenStr(dmsToken)
+			dmsUserId, err := resolveSqlWorkbenchLoginUserID(c, dmsToken)
 			if err != nil {
-				sqlWorkbenchService.log.Errorf("ParseUidFromJwtTokenStr err: %v", err)
-				return fmt.Errorf("parse dms user uid from token err: %v", err)
+				sqlWorkbenchService.log.Errorf("%v", err)
+				return err
+			}
+			if dmsToken == "" {
+				dmsToken = "document-refresh:" + dmsUserId
 			}
 
 			// 检查缓存中是否有有效的 ODC 会话

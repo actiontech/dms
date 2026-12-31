@@ -337,10 +337,7 @@ func (s *APIServer) initRouter() error {
 			sqlWorkbenchV1.Use(middleware.ProxyWithConfig(middleware.ProxyConfig{
 				Skipper:  middleware.DefaultSkipper,
 				Balancer: middleware.NewRandomBalancer(targets),
-				Rewrite: map[string]string{
-					"/odc_query":   "/",
-					"/odc_query/*": "/$1",
-				},
+				Rewrite:  sqlWorkbenchProxyRewrite(),
 			}))
 		}
 	}
@@ -428,7 +425,7 @@ func (s *APIServer) installMiddleware() error {
 			}
 			for _, notSkipPath := range notSkipJWTPaths {
 				if strings.HasSuffix(uri, notSkipPath) || strings.HasPrefix(uri, notSkipPath) {
-					return false
+					return allowSqlWorkbenchDocumentByRefreshToken(c)
 				}
 			}
 			// Non-DMS component's own uri

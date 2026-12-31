@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	pkgConst "github.com/actiontech/dms/internal/dms/pkg/constant"
 	jwtPkg "github.com/actiontech/dms/pkg/dms-common/api/jwt"
 	utilLog "github.com/actiontech/dms/pkg/dms-common/pkg/log"
 	pkgRand "github.com/actiontech/dms/pkg/rand"
@@ -41,6 +42,9 @@ func (au *AuthLoginSessionUsecase) CheckSingleActiveSession(gatewayForwardedHead
 				return next(c)
 			}
 			if tokenDetail.LoginType == AccessTokenLogin {
+				return next(c)
+			}
+			if tokenDetail.UID == pkgConst.UIDOfUserSys {
 				return next(c)
 			}
 
